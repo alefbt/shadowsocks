@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+#
+# Void Copyright NO ONE
+#
+# Void License
+#
+# The code belongs to no one. Do whatever you want.
+#
+# AEAD cipher for shadowsocks
+#
+
+from __future__ import annotations
+
+import hashlib
+from ctypes import byref, c_int, c_void_p, create_string_buffer
+from struct import pack, unpack
+
+from shadowsocks.crypto import hkdf, util
+
+EVP_CTRL_GCM_SET_IVLEN = 0x9
+EVP_CTRL_GCM_GET_TAG = 0x10
+EVP_CTRL_GCM_SET_TAG = 0x11
+
+EVP_CTRL_AEAD_SET_IVLEN = EVP_CTRL_GCM_SET_IVLEN
+EVP_CTRL_AEAD_SET_TAG = EVP_CTRL_GCM_SET_TAG
+EVP_CTRL_AEAD_GET_TAG = EVP_CTRL_GCM_GET_TAG
+
+AEAD_MSG_LEN_UNKNOWN = 0
+AEAD_CHUNK_SIZE_LEN = 2
+AEAD_CHUNK_SIZE_MASK = 0x3FFF
+
+CIPHER_NONCE_LEN = {
+    "aes-128-gcm": 12,
+    "aes-192-gcm": 12,
+    "aes-256-gcm": 12,
+    "aes-128-ocb": 12,  # requires openssl 1.1
+    "aes-192-ocb": 12,
+    "aes-256-ocb": 12,
+    "chacha20-poly1305": 12,
+    "chacha20-ietf-poly1305": 12,
+    "xchacha20-ietf-poly1305": 24,
+    "sodium:aes-256-gcm": 12,
+}
+
+CIPHER_TAG_LEN = {
+    "aes-128-gcm": 16,
+    "aes-192-gcm": 16,
+    "aes-256-gcm": 16,
+    "aes-128-ocb": 16,  # requires openssl 1.1
+    "aes-192-ocb": 16,
+    "aes-256-ocb": 16,
+    "chacha20-poly1305": 16,
+    "chacha20-ietf-poly1305": 16,
+    "xchacha20-ietf-poly1305": 16,
+    "sodium:aes-256-gcm": 16,
+}
+
+SUBKEY_INFO = b"ss-subkey"
+
+libsodium = None
+sodium_loaded = False
+
+
+def load_sodium(path=None):
+    """Load libsodium (used only for its fast nonce increment helper)."""
+    global libsodium, sodium_loaded
+
+    libsodium = util.find_library("sodium", "sodium_increment",
+                                  "libsodium", path)
+    if libsodium is None:
+        return
+
+    if libsodium.sodium_init() < 0:
+        libsodium = None
+        return
+
+    libsodium.sodium_increment.restype = c_void_p
+    libsodium.sodium_increment.argtypes = (c_void_p, c_int)
+    sodium_loaded = True
+
+
+def nonce_increment(nonce, nlen: int) -> None:
+    """Increment a little-endian nonce buffer by one, in place.
+
+    Pure-Python fallback for when libsodium's ``sodium_increment`` is absent.
+    ``nonce`` is a ctypes string buffer: element reads/writes use 1-byte
+    ``bytes`` objects in Python 3.
+    """
+    c = 1
+    for i in range(nlen):
+        c += nonce[i][0]
+        nonce[i] = bytes((c & 0xFF,))
+        c >>= 8
+
+
+class AeadCryptoBase:
+    """Handles the chunked AEAD framing of the shadowsocks protocol.
+
+    TCP Chunk (after encryption, *ciphertext*)
+    +-----------+-------------+----------+----------+
+    | *DataLen* | DataLen_TAG |  *Data*  | Data_TAG |
+    +-----------+-------------+----------+----------+
+    |     2     |    Fixed    | Variable |  Fixed   |
+    +-----------+-------------+----------+----------+
+    """
+
+    def __init__(self, cipher_name, key, iv, op, crypto_path=None):
+        self._op = int(op)
+        self._salt = iv
+        self._nlen = CIPHER_NONCE_LEN[cipher_name]
+        self._nonce = create_string_buffer(self._nlen)
+        self._tlen = CIPHER_TAG_LEN[cipher_name]
+
+        crypto_hkdf = hkdf.Hkdf(iv, key, algorithm=hashlib.sha256)
+        self._skey = crypto_hkdf.expand(info=SUBKEY_INFO, length=len(key))
+        # _chunk['mlen']: -1 waiting len header; n>0 waiting data
+        self._chunk = {"mlen": AEAD_MSG_LEN_UNKNOWN, "data": b""}
+
+        if not sodium_loaded:
+            crypto_path = dict(crypto_path) if crypto_path else {}
+            load_sodium(crypto_path.get("sodium", None))
+
+    def clean(self):  # pragma: no cover - overridden by concrete ciphers
+        pass
+
+    def nonce_increment(self) -> None:
+        if sodium_loaded:
+            libsodium.sodium_increment(byref(self._nonce), c_int(self._nlen))
+        else:
+            nonce_increment(self._nonce, self._nlen)
+
+    def cipher_ctx_init(self) -> None:
+        self.nonce_increment()
+
+    def aead_encrypt(self, data):  # pragma: no cover - abstract
+        raise NotImplementedError("Must implement aead_encrypt method")
+
+    def encrypt_chunk(self, data: bytes) -> bytes:
+        plen = len(data)
+        ctext = [self.aead_encrypt(pack("!H", plen & AEAD_CHUNK_SIZE_MASK))]
+        if len(ctext[0]) != AEAD_CHUNK_SIZE_LEN + self._tlen:
+            self.clean()
+            raise Exception("size length invalid")
+        ctext.append(self.aead_encrypt(data))
+        if len(ctext[1]) != plen + self._tlen:
+            self.clean()
+            raise Exception("data length invalid")
+        return b"".join(ctext)
+
+    def encrypt(self, data: bytes) -> bytes:
+        plen = len(data)
+        if plen <= AEAD_CHUNK_SIZE_MASK:
+            return self.encrypt_chunk(data)
+        ctext = []
+        while plen > 0:
+            mlen = min(plen, AEAD_CHUNK_SIZE_MASK)
+            ctext.append(self.encrypt_chunk(data[:mlen]))
+            data = data[mlen:]
+            plen -= mlen
+        return b"".join(ctext)
+
+    def aead_decrypt(self, data):  # pragma: no cover - abstract
+        raise NotImplementedError("Must implement aead_decrypt method")
+
+    def decrypt_chunk_size(self, data: bytes):
+        if self._chunk["mlen"] > 0:
+            return self._chunk["mlen"], data
+        data = self._chunk["data"] + data
+        self._chunk["data"] = b""
+
+        hlen = AEAD_CHUNK_SIZE_LEN + self._tlen
+        if hlen > len(data):
+            self._chunk["data"] = data
+            return 0, b""
+        plen = self.aead_decrypt(data[:hlen])
+        plen, = unpack("!H", plen)
+        if plen & AEAD_CHUNK_SIZE_MASK != plen or plen <= 0:
+            self.clean()
+            raise Exception("Invalid message length")
+        return plen, data[hlen:]
+
+    def decrypt_chunk_payload(self, plen: int, data: bytes):
+        data = self._chunk["data"] + data
+        if len(data) < plen + self._tlen:
+            self._chunk["mlen"] = plen
+            self._chunk["data"] = data
+            return b"", b""
+        self._chunk["mlen"] = AEAD_MSG_LEN_UNKNOWN
+        self._chunk["data"] = b""
+
+        plaintext = self.aead_decrypt(data[:plen + self._tlen])
+        if len(plaintext) != plen:
+            self.clean()
+            raise Exception("plaintext length invalid")
+        return plaintext, data[plen + self._tlen:]
+
+    def decrypt_chunk(self, data: bytes):
+        plen, data = self.decrypt_chunk_size(data)
+        if plen <= 0:
+            return b"", b""
+        return self.decrypt_chunk_payload(plen, data)
+
+    def decrypt(self, data: bytes) -> bytes:
+        ptext = []
+        pnext, left = self.decrypt_chunk(data)
+        ptext.append(pnext)
+        while len(left) > 0:
+            pnext, left = self.decrypt_chunk(left)
+            ptext.append(pnext)
+        return b"".join(ptext)
